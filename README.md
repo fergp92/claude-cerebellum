@@ -233,6 +233,23 @@ Embeddings are retained as an *optional suggestor layer* (Phase 8) that proposes
 
 Real-time consolidation during active work competes for context tokens and attention. Offline processing mirrors biology: the hippocampus captures raw events during the day; consolidation happens during sleep when the system is not under load. This keeps working sessions fast and focused.
 
+**How does this compare to mem0, MemGPT/Letta, Zep, OpenChronicle?**
+
+Most current "AI memory" projects sit in one of two places: capture (watching what the agent and user do; OpenChronicle is the strongest current OSS example) or reasoning-via-embeddings RAG (mem0, MemGPT/Letta, Zep). Cerebellum is a reasoning layer, but explicitly **not** embedding-first: the authoritative store is a typed deterministic graph, and embeddings are kept as an optional human-reviewed suggestor. This trades fuzzy semantic recall for full citability: every retrieved node can show the typed-edge path that surfaced it. Cerebellum is also composable with capture-oriented projects rather than competitive with them; a capture tool can feed candidate nodes into the hippocampus while Cerebellum owns the rest of the pipeline.
+
+See [`ARCHITECTURE.md` Section 21](ARCHITECTURE.md#21-prior-art-and-positioning) for the full comparison and the open-substrate/commercial-productization split (HaaS sits on top of Cerebellum).
+
+## Related projects
+
+| Project | Layer | Relationship to Cerebellum |
+|---------|-------|---------------------------|
+| [OpenChronicle](https://github.com/Einsia/OpenChronicle) | Capture (macOS AX events) | Composable: can feed candidates into Cerebellum hippocampus |
+| mem0 | Reasoning via embeddings | Adjacent: different design tradeoffs (embedding-first vs typed-graph-first) |
+| Letta (MemGPT) | Reasoning ("LLM OS") | Adjacent: virtual-context paging vs deterministic typed retrieval |
+| Zep | Reasoning (temporal + graph hybrid) | Adjacent: closest in spirit, different retrieval semantics |
+| LangChain memory | Reasoning (buffer family) | Adjacent: lighter-weight, no consolidation or anti-hallucination guarantees |
+| OpenAI Chronicle | Capture plus reasoning (closed) | Closed-source counterpart; OpenChronicle is the OSS reaction |
+
 ## Contributing
 
 This is an open architecture. Contributions welcome:

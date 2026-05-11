@@ -152,6 +152,11 @@ $PROJECT_ROOT/.neuro-memory/             # hippocampus, per feature branch
 |   |   |-- checkpoints/
 |   |   |   |-- checkpoint_*.md          # working-memory snapshots
 |   |   |-- load-trace.jsonl             # cognitive load timeline
+|   |   |-- inbox/                       # external encoder drop-zone (Section 12.5)
+|   |   |   |-- candidate-*.yaml         # awaiting validation
+|   |   |   |-- processed/               # accepted candidates moved here
+|   |   |   |-- rejected/                # rejected candidates with .reason.txt sidecars
+|   |   |-- pending-review/              # candidates parked due to contradiction lockout
 |   |-- archive/                         # archived feature directories after merge
 
 ~/.claude/$PROJECT/suggestor/            # optional, only if enabled
@@ -696,10 +701,12 @@ Location: `~/.claude/neuro-memory/` as a self-contained Node package.
 |-- package-lock.json                   # committed
 |-- bin/
 |   |-- neuro                           # single CLI with subcommands
+|   |-- cerebellum-encode-mcp           # MCP server for external encoders (Section 12.5 Surface C)
 |-- lib/
 |   |-- graph.js                        # parser and validator for graph.yaml
 |   |-- retrieval.js                    # retrieval pipeline
-|   |-- encoder.js                      # encoding from PEs, user-explicit, skill-derived
+|   |-- encoder.js                      # encoding pipeline, shared by all 4 surfaces in 12.5
+|   |-- inbox-watcher.js                # filesystem watcher for hippocampus/<branch>/inbox/ (Section 12.5 Surface B)
 |   |-- sleep/
 |   |   |-- light.js
 |   |   |-- deep.js
@@ -747,6 +754,8 @@ Location: `~/.claude/neuro-memory/` as a self-contained Node package.
 | `neuro migrate --from-legacy` | Phase 0 migration |
 | `neuro migrate --rollback-to <phase>` | Phase rollback |
 | `neuro audit verify` | Hash-chain tamper verification |
+| `neuro encode --file <path> \| --stdin \| --inline "..."` | Write a candidate memory node into the hippocampus (Section 12.5) |
+| `neuro pending --list \| --approve <id> \| --reject <id>` | Review and resolve parked candidates from external encoders |
 
 ### 12.3 Hooks in `.claude/settings.json`
 
@@ -779,6 +788,105 @@ Registered via the `scheduled-tasks` MCP.
   cron: "7 4 * * 0"
   prompt: "Run neuro sleep rem for all active projects"
 ```
+
+### 12.5 External Encoding Interface
+
+Capture sources (an OS-level observer, an IDE plugin, a Slack listener, a CLI script, an MCP-connected tool) need a stable way to write candidate memories into the hippocampus without depending on Cerebellum's internals. The interface is intentionally minimal and offered on four surfaces. All four converge on the same validation pipeline and the same on-disk format.
+
+**Candidate payload schema** (`candidate-node.yaml`):
+
+```yaml
+schema_version: 1
+candidate:
+  type: feedback | task-type | schema | reference | project | observation
+  title: "..."
+  body: |
+    ...
+  proposed_metadata:
+    confidence: 0.0-1.0          # optional; encoder defaults if omitted
+    strength: 0.0-1.0            # optional
+    scope:
+      projects: ["*" | "<id>", ...]
+      task_types: ["..."]
+    classification: internal | confidential | public
+  provenance:
+    source: capture-tool | user-cli | mcp-client | hook | scripted
+    source_id: "openchronicle@1.2.0" | "vscode-ext@..." | ...
+    captured_at: ISO-8601
+    raw_signal_ref: <path or URL, optional>
+  proposed_edges:                # optional; suggestions, not authoritative
+    - { type: APPLIES-TO | CONTRADICTS | SUPERSEDES | ANALOG-TO, target: <node_id>, rationale: "..." }
+```
+
+Untrusted sources have `trust: untrusted` forced at admission regardless of what the payload declares (Section 10.5 injection defense). Promotion from untrusted to trusted requires explicit user approval via the `approve` skill or `neuro pending --approve <id>`.
+
+**Surface A: CLI subcommand**
+
+```
+neuro encode --file <path-to-candidate.yaml>
+neuro encode --stdin              < candidate.yaml
+neuro encode --inline 'title=...; body=...; type=feedback; source=user-cli'
+```
+
+Synchronous. Validates schema, writes to `hippocampus/<branch>/candidate-nodes.yaml`, returns the assigned candidate id. Exit code 0 on accept, non-zero on schema failure or contradiction lockout. Intended for human use and scripted pipelines.
+
+**Surface B: File drop-zone**
+
+A capture tool that cannot spawn `neuro` drops a `candidate-*.yaml` file into:
+
+```
+<project-root>/.neuro-memory/hippocampus/<branch>/inbox/
+```
+
+A filesystem watcher (started by `SessionStart` hook, or by `neuro daemon` if running) ingests anything matching `candidate-*.yaml`, validates it, moves accepted files to `inbox/processed/` and rejected ones to `inbox/rejected/` with a sibling `.reason.txt`. This surface is the recommended path for high-frequency capture tools because it decouples write rate from CLI startup cost.
+
+**Surface C: MCP server `cerebellum-encode`**
+
+Exposes one tool to any MCP client:
+
+```jsonc
+{
+  "name": "encode_candidate",
+  "description": "Write a candidate memory node into Cerebellum's hippocampus.",
+  "inputSchema": {
+    "type": "object",
+    "required": ["type", "title", "body", "provenance"],
+    "properties": { /* mirrors the candidate payload schema above */ }
+  }
+}
+```
+
+The MCP server runs locally (default `127.0.0.1:7741`), authenticates clients via a per-project token in `cortex/config.yaml`, and writes via the same validation pipeline as Surface A. This is the recommended path for tool-using agents (OpenChronicle, Slack listeners, IDE plugins) that already speak MCP.
+
+**Surface D: In-process hook**
+
+Tools that ship as `.claude/settings.json` hooks can call `lib/encoder.js` directly:
+
+```javascript
+import { encodeCandidate } from "~/.claude/neuro-memory/lib/encoder.js";
+await encodeCandidate({ type: "observation", title, body, provenance });
+```
+
+Lowest-latency path. Used internally by `session-end.js`. Available to user-authored hooks that want to encode without round-tripping through CLI or MCP.
+
+**Validation pipeline (shared by A-D)**
+
+1. Schema validation against `schema_version`. Unknown versions are rejected with a descriptive error so capture tools upgrade explicitly.
+2. Provenance check: source registered, trust level resolved (Section 10.3).
+3. Scope check: `proposed_metadata.scope.projects` must overlap the active project, otherwise the candidate is dropped with a `scope-mismatch` reason.
+4. Contradiction scan: if the candidate triggers `CONTRADICTS` against any existing high-confidence cortex node, the candidate is parked in `pending-review/` and surfaced at next session start instead of silently failing or silently overwriting.
+5. Hash-chain append to `audit/writes.jsonl` (Section 10.4) with the full payload and the surface that submitted it.
+6. Hippocampus write to `candidate-nodes.yaml`.
+
+The candidate is **not** yet in the cortex. Promotion happens via the normal consolidation paths: light sleep (Section 8.2), deep sleep (Section 8.3), merge consolidation (Section 8.5). External encoding writes to the hippocampus only; the user remains the gatekeeper for what graduates to authoritative memory.
+
+**Rate limiting and quotas**
+
+Per source_id rate limit (default 60 candidates per minute, configurable in `cortex/config.yaml`). Excess are queued for the drop-zone surface and rejected with HTTP 429 for the MCP surface. Prevents a runaway capture tool from flooding the hippocampus and forces sources to batch.
+
+**Why four surfaces and not one**
+
+Each surface optimizes for a different deployment shape: CLI for humans and shell scripts, drop-zone for high-frequency local processes that cannot pay CLI startup cost, MCP for tool-using agents that already speak the protocol, in-process for hooks that need lowest latency. All four hit the same validation pipeline, so security and contradiction guarantees hold regardless of which path a capture tool chooses.
 
 ---
 
@@ -880,6 +988,41 @@ Each phase is reversible via `neuro migrate --rollback-to <phase>`. Legacy syste
 | **P8 Suggestor + REM sleep** | Activate suggestor with embeddings. Weekly REM. Pending associations gated. | Low-medium | Optional |
 | **P9 Retire legacy** | Legacy files become read-only symlinks to graph-generated views. | Low (reversible) | After 4+ weeks stable |
 
+### 14.1 MemPalace-inspired additions (2026-04-20)
+
+- **Temporal validity windows on edges** (`valid_from`, `valid_until` ISO dates). Expander drops invalid edges during pathway traversal. Closes the gap between `status: stale` (node-level) and fact-expiry (edge-level).
+- **Verbatim drawer on nodes** (optional `drawer: { verbatim, source_ref, captured_at }`). Preserves raw user correction text alongside the compiled memory. Inspired by MemPalace's "drawers" primitive and its no-summarization policy.
+- **Pre-compact hook** (Claude Code `PreCompact` event). Writes a checkpoint marker to `hippocampus/<branch>/prediction-errors.jsonl` before context compression, so in-flight surprises are not lost.
+
+### 14.2 P3 scaffold status (2026-04-20)
+
+Landed in neuro-memory reference implementation:
+- Hippocampus writer/reader with SHA-256 hash chain
+- `recordPredictionError` and `remember` encoding APIs
+- CLI subcommands `neuro correct` and `neuro remember`
+- `hooks/pre-compact.js` and `hooks/session-end.js` (light-sleep stub)
+- Edge-level temporal validity honored by the retrieval expander
+- Token-baseline metric estimator
+
+Follow-up items for P3 completion: auto-capture of prediction errors from live conversation (Claude-CLI-driven), schema evolution checks in `neuro graph validate` for drawer/temporal fields, full light-sleep pass (decay curve + stale flagging writeback).
+
+### 14.3 External Encoding Interface (P3 extension)
+
+The external encoding interface (Section 12.5) is the surface that lets capture tools, IDE plugins, MCP clients, and user-authored hooks feed the hippocampus without depending on Cerebellum's internals. It is implemented as a P3 extension because all four surfaces converge on the same encoder pipeline that P3 already exercises internally.
+
+Implementation order (each step is reversible):
+
+1. **Encoder pipeline consolidation.** Refactor `lib/encoder.js` so the 6-step validation pipeline (schema, provenance, scope, contradiction, hash-chain, write) is a single function called by every surface. Add property tests that the same candidate produces the same on-disk state regardless of which surface submitted it.
+2. **Surface A: CLI.** Add `neuro encode --file | --stdin | --inline` and `neuro pending --list | --approve | --reject`. Golden tests for each input mode.
+3. **Surface B: File drop-zone.** Implement `lib/inbox-watcher.js` using `fs.watch` (or `chokidar` if cross-platform reliability requires it; supply chain audit before adopting). Wire into `SessionStart` hook. Integration test that a file dropped in `inbox/` ends up in `processed/` or `rejected/`.
+4. **Surface C: MCP server.** Implement `bin/cerebellum-encode-mcp` exposing `encode_candidate`. Local-only binding, per-project token from `cortex/config.yaml`. Integration test with a fake MCP client.
+5. **Surface D: In-process hook.** Export `encodeCandidate` from `lib/encoder.js` as the public API consumed by `session-end.js` and any user hook. Document the signature in `lib/encoder.js` JSDoc.
+6. **Rate limit + quotas.** Per-source-id sliding window in `lib/encoder.js`. Configurable in `cortex/config.yaml` (`encoder.rate_limit.per_source_per_minute`, default 60). Returns 429 on MCP surface, queues on drop-zone surface, errors on CLI.
+7. **Schema versioning.** Reject unknown `schema_version` with a descriptive error. Add a `neuro encode --schema-version` flag for explicit upgrades.
+8. **OpenChronicle reference integration.** Ship a worked example in `docs/integrations/openchronicle.md` showing how to point OpenChronicle's MCP output at Cerebellum's `cerebellum-encode-mcp`. Validates the composability claim from Section 21.3 with real code.
+
+Promotion gate: P3 is considered complete only when all four surfaces pass the property test that submissions converge on the same hippocampus state, and the OpenChronicle integration example runs end-to-end on a fresh checkout.
+
 ---
 
 ## 15. Validation
@@ -980,7 +1123,77 @@ Measured over rolling 4-week windows post-P5 activation.
 
 ---
 
-## 21. Next Steps
+## 21. Prior Art and Positioning
+
+The "memory for AI agents" space has accelerated rapidly. This section maps the landscape and clarifies where Cerebellum sits relative to other projects.
+
+### 21.1 The three layers
+
+A complete memory system for an AI agent typically spans three layers:
+
+1. **Capture layer.** Observes what the agent and the user are doing (screen events, file edits, tool calls, app focus, conversation messages, IDE state) and turns the raw stream into structured candidates for memory.
+2. **Reasoning layer.** Decides what is worth remembering, how it relates to existing knowledge, when to retrieve it, when to forget, and what to assert based on it.
+3. **Surfacing layer.** Exposes the memory to the agent at runtime (MCP tools, prompt injection, direct context loading).
+
+Most existing projects optimize for one layer and treat the others as out of scope or as integration surface.
+
+### 21.2 Comparable projects
+
+| Project | Primary layer | Storage | Retrieval | License |
+|---------|--------------|---------|-----------|---------|
+| OpenChronicle (Einsia/OpenChronicle) | Capture (macOS AX events, screenshots secondary) | Markdown plus SQLite | Tool calls plus MCP | MIT |
+| mem0 | Reasoning (RAG-style) | Vector store | Embedding similarity | Apache-2.0 |
+| Letta (formerly MemGPT) | Reasoning ("LLM OS", virtual context paging) | Vector plus structured | Self-managed page-in/out | Apache-2.0 |
+| Zep | Reasoning (temporal facts plus graph) | Hybrid graph plus vector | Hybrid semantic plus temporal | Apache-2.0 / commercial |
+| LangChain memory | Reasoning (buffer family) | Various adapters | Buffer types (window, summary, vector) | MIT |
+| OpenAI Chronicle | Capture plus reasoning, closed | Proprietary | Proprietary | Closed |
+| Vanilla `MEMORY.md` per project | None (flat dump) | Single Markdown file | Whole-file load at session start | N/A |
+| **Claude Cerebellum** | **Reasoning** | **Typed graph in YAML plus Markdown** | **Deterministic typed-edge traversal with neuroscience-grounded scoring** | **MIT** |
+
+Star counts and feature sets shift quickly. The table captures positioning, not a benchmark.
+
+### 21.3 Where Cerebellum sits
+
+Cerebellum is a **reasoning layer**. It does not capture screen events, sample audio, or watch file systems. It assumes some other process is producing candidate memories (the user typing a correction, a Claude Code session-end hook, an MCP-connected capture tool, a Slack listener) and focuses on:
+
+- Typing those memories explicitly (node and edge schema in Section 6).
+- Scoring them with confidence, strength, provenance, classification, trust.
+- Retrieving them deterministically with traceable paths (Section 7).
+- Consolidating, decaying, and reconciling them via biologically inspired sleep cycles (Section 8).
+- Making contradictions visible rather than letting them accumulate silently (Section 10).
+
+This makes Cerebellum naturally composable with capture-oriented projects rather than competitive with them. A practical integration:
+
+- A capture tool (OpenChronicle is the strongest current OSS exemplar on macOS) writes candidate nodes into the hippocampus via the external encoding interface in Section 12.5 (CLI, file drop-zone, MCP server, or in-process hook).
+- Cerebellum decides whether those candidates survive to the cortex, how strongly they bind, when they decay, and how they interact with prior knowledge.
+- The same Cerebellum instance can be fed by multiple capture sources without changing its retrieval guarantees.
+
+The capture/reasoning boundary is intentional. Capture is platform-specific and noisy. Reasoning should be platform-agnostic and auditable. Mixing them in one codebase couples problems that decompose cleanly.
+
+### 21.4 Why this design and not an embedding-first one
+
+Most current memory layers (mem0, LangChain memory adapters, Letta in default config) lean on embeddings for retrieval. Embeddings are powerful for fuzzy semantic search but introduce two costs that conflict with Cerebellum's master design filters (hallucination minimization and security; see Section 2.2):
+
+1. **Opaque retrieval.** "These two vectors were close in some embedding space" is not a citation. For a system whose top-line goal is auditability, every retrieved node must be traceable to a deterministic reason it surfaced. Typed-edge traversal provides that; embedding similarity does not.
+2. **Black-box false friends.** Embedding similarity can surface contextually wrong content that happens to be semantically near the query. Without typed edges and explicit scope filters, there is no structural defense against this category of error.
+
+Cerebellum keeps embeddings as an **optional suggestor layer** (Section 11, deployed in Phase 8 per Section 15). The suggestor proposes candidate `ANALOG-TO` edges across projects; proposals require human approval before they become authoritative. Generative discovery (riskier, weaker, useful) is separated from authoritative memory (stronger, safer), mirroring biology's split between hippocampus (pattern separation) and neocortex (pattern completion).
+
+### 21.5 Why open source and what productizes on top
+
+Cerebellum is published as an architecture spec plus a reference implementation under MIT. The open spec is not a commercial product on its own; it is the substrate.
+
+Productization happens on top. The reference productization is **Harness-as-a-Service (HaaS)**, owned by Cloudpany, which packages Cerebellum into a hosted, multi-tenant memory substrate with managed graphs, MCP integration, sleep cycle scheduling, a tooling marketplace for capture sources, and operational guarantees. HaaS is closed-source and commercial. Cerebellum stays open so any other builder can also ship product layers on top.
+
+The split (open substrate, commercial productization) follows the pattern that has consistently worked across infrastructure cycles. Builders of infrastructure rarely become the products themselves; the products are built by those who apply the infrastructure to a domain. Locking the substrate would prevent the ecosystem of products that justify the substrate existing.
+
+### 21.6 Positioning statement
+
+> Cerebellum is the deterministic, neuroscience-grounded **reasoning layer** for agent memory. It sits below the agent and above the capture tools. It provides typed retrieval, biologically inspired consolidation, and built-in anti-hallucination guarantees. It is composable with any capture source, any LLM provider, and any product layer. It is MIT-licensed by design so the ecosystem on top can grow.
+
+---
+
+## 22. Next Steps
 
 1. Review this spec as a community.
 2. Post-approval: produce a phased implementation plan with tasks per phase.
